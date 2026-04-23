@@ -27,7 +27,6 @@ import inspect
 import random
 from typing import Any
 import warnings
-import itertools
 
 from torch.utils.data import Dataset, Sampler
 import torch
@@ -158,7 +157,6 @@ class Node(Dataset, metaclass=NodeMeta):
         self.configure_parents(parents)
 
         self.setup(**setup_kwargs) #user init hook
-        self._is_initialized = True
 
     @property
     def is_finite(self):
@@ -209,8 +207,9 @@ class Node(Dataset, metaclass=NodeMeta):
                     f"you MUST pass it as a keyword argument (e.g., param={parents!r}).\n"
                     f"Positional arguments are strictly reserved for parent nodes.\n"
                     f"Correct Usage:\n"
-                    f"  Source Node:  {self.__class__.__name__}(filepath='data.csv')\n"
-                    f"  Process Node: {self.__class__.__name__}(parent_node, factor=10)\n"
+                    f"  Source Node:  {self.__class__.__name__}(argument='some_value')\n"
+                    f"  Process Node: {self.__class__.__name__}(parent_node, argument='some_value')\n"
+                    f"Available arguments for setup(): {inspect.signature(self.setup)}"
                 )
 
         self.parents = parents if parents is not None else []
@@ -536,6 +535,8 @@ class Node(Dataset, metaclass=NodeMeta):
         This is the default mode. It just sets a boolean flag self.training = True, so that
         operations that behave differently in training vs eval can check it and adjust their behavior accordingly.
         For example, a node might apply random augmentations only in training mode, or bypass them in eval mode.
+        This is, although common, not recommended, as you'd lock the node behaviour. You should ideally control this explicitly
+        via parameters in the setup method, so you can have total flexibility.
         """
         self._set_attribute_recursive('_training', True, set())
 
@@ -544,6 +545,7 @@ class Node(Dataset, metaclass=NodeMeta):
         Sets the dataset to evaluation mode. Propagates the mode to all upstream nodes.
         
         Just a boolean flag self.training = False. In this mode, nodes can adjust their behavior accordingly, for example by bypassing random augmentations.
+        This is, although common, not recommended, as you'd lock the node behaviour. You should ideally control this explicitly via parameters in the setup method, so you can have total flexibility.
         """
         self._set_attribute_recursive('_training', False, set())
 
@@ -586,8 +588,6 @@ class Node(Dataset, metaclass=NodeMeta):
         if self._pass_index:
             kwargs['index'] = index
 
-        #fetch inputs from parents
-        inputs = None
         f_kwargs = {} #unpack with **
         f_args = [] #unpack with *
         # list of parents (ordered)
@@ -781,7 +781,7 @@ def smart_copy(obj: Any) -> Any:
         return obj.copy()
     
     # no need to copy immutable primitives, safe to return as is
-    elif isinstance(obj, (int, float, str, bool, type(None))):
+    elif isinstance(obj, (int, float, str, bool, type(None))) or type(obj) is object:
         return obj
     
     
