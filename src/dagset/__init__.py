@@ -28,7 +28,7 @@ import random
 from typing import Any
 import warnings
 
-from torch.utils.data import Dataset, Sampler
+from torch.utils.data import Dataset, Sampler, default_collate
 import torch
 #optional imports for smart_copy
 try:
@@ -709,9 +709,6 @@ class Node(Dataset, metaclass=NodeMeta):
         return x & 0xFFFFFFFFFFFFFFFF
 
 
-# class IterableNode(Node):
-#     ...
-
 class _FailedSample:
     """
     Wrapper for failed samples.
@@ -725,6 +722,40 @@ class _FailedSample:
 
     def __repr__(self):
         return f"_FailedSample(index={self.index}, error={repr(self.error)})"
+
+
+
+class ZipAsDict(Node):
+    """
+    Combines outputs from multiple parallel parent nodes into a single dictionary.
+
+    If parents are provided as a dict, their keys are preserved.
+    If parents are provided as a list, they are assigned string integer keys ("0", "1", ...).
+
+    Parameters
+    ----------
+    flatten : bool, optional
+        If True, dict outputs from parents are unpacked into the top-level dict.
+        Useful when one parent is itself an adapter that already returns a dict
+        (e.g. combining inputs and labels into a flat sample dict).
+        In case of key collisions, later parents overwrite earlier ones.
+    """
+    def setup(self, flatten=False):
+        self.flatten = flatten
+
+    def forward(self, *args, **kwargs):
+        out = {}
+        for i, v in enumerate(args):
+            if self.flatten and isinstance(v, dict):
+                out.update(v)
+            else:
+                out[str(i)] = v
+        for k, v in kwargs.items():
+            if self.flatten and isinstance(v, dict):
+                out.update(v)
+            else:
+                out[k] = v
+        return out
 
 
 class SizableSequentialSampler(Sampler):
@@ -833,10 +864,11 @@ class ReplacerCollate:
     This is used in the DataLoader to handle _FailedSample instances returned by nodes when continue_on_error=True or when filtering causes None propagation.
     It detects the index of the failed sample and deterministically generates a new sample index to replace it, ensuring reproducibility.
     """
-    def __init__(self, dataset, max_retries=1000, same_index=False):
+    def __init__(self, dataset, max_retries=1000, same_index=False, collate_fn=default_collate):
         self.dataset = dataset
         self.max_retries = max_retries
         self.same_index = same_index
+        self.collate_fn = collate_fn
         self.RETRY_SALT = 0xBC58476D1CE4E5B9
 
     def __call__(self, batch):
@@ -847,7 +879,9 @@ class ReplacerCollate:
                 repaired_batch.append(replacement)
             else:
                 repaired_batch.append(item)
-        return repaired_batch
+        if self.collate_fn is None:
+            return repaired_batch
+        return self.collate_fn(repaired_batch)
 
     def _get_replacement(self, failed_index):
         """
