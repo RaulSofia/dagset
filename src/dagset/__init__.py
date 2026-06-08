@@ -147,10 +147,19 @@ class Node(Dataset, metaclass=NodeMeta):
         #signature checks and magic injection
         sig = inspect.signature(self.forward)
         params = sig.parameters
-        has_kwargs = any(p.kind == p.VAR_KEYWORD for p in params.values())
         
-        self._pass_seed = has_kwargs or 'seed' in params
-        self._pass_index = has_kwargs or 'index' in params
+        # i am removing magic injection in case of kwargs present. it causes confusion with 
+        # zip and concat nodes, where the forward needs to be flexible to accept whatever parents are given,
+        # but not the index and seed.
+        # and most importantly, we only want magic injection if the signature is very explicit about them
+        # here's what was before for reference:
+        # has_kwargs = any(p.kind == p.VAR_KEYWORD for p in params.values())
+        # self._pass_seed = has_kwargs or 'seed' in params
+        # self._pass_index = has_kwargs or 'index' in params
+
+        self._pass_seed = 'seed' in params
+        self._pass_index = 'index' in params
+
         self._forward_sig = sig # cache signature for validation
 
         self._is_finite_explicit = is_finite
@@ -189,6 +198,9 @@ class Node(Dataset, metaclass=NodeMeta):
         Validates parents, calculates length/finiteness.
         Used by __init__ and clone().
         """
+        if isinstance(parents, tuple): #allow tupple parents for convenience but internals are just like lists
+            parents = list(parents)
+
         if parents is not None:
             # Strict validation to enforce keyword usage for source nodes
             is_valid_parent = False
@@ -725,37 +737,58 @@ class _FailedSample:
 
 
 
-class ZipAsDict(Node):
+class Zip(Node):
     """
-    Combines outputs from multiple parallel parent nodes into a single dictionary.
-
-    If parents are provided as a dict, their keys are preserved.
-    If parents are provided as a list, they are assigned string integer keys ("0", "1", ...).
-
-    Parameters
-    ----------
-    flatten : bool, optional
-        If True, dict outputs from parents are unpacked into the top-level dict.
-        Useful when one parent is itself an adapter that already returns a dict
-        (e.g. combining inputs and labels into a flat sample dict).
-        In case of key collisions, later parents overwrite earlier ones.
+    Zips the outputs of multiple parent nodes.
+    Returns a tuple if parents were a list/tuple, and a dict if parents were a dict.
     """
-    def setup(self, flatten=False):
-        self.flatten = flatten
-
     def forward(self, *args, **kwargs):
-        out = {}
-        for i, v in enumerate(args):
-            if self.flatten and isinstance(v, dict):
-                out.update(v)
-            else:
-                out[str(i)] = v
-        for k, v in kwargs.items():
-            if self.flatten and isinstance(v, dict):
-                out.update(v)
-            else:
-                out[k] = v
-        return out
+        if kwargs:
+            return kwargs
+        return args
+
+
+class Merge(Node):
+    """
+    Concatenates the outputs of multiple parent nodes.
+    - If parents output dicts, it merges them (keys_dictA + keys_dictB). Raises a ValueError if there are overlapping keys.
+    - If parents output lists/tuples, it concatenates them (e.g., listA + listB).
+    
+    Raises a TypeError if the output types across parents do not match.
+    """
+    def forward(self, *args, **kwargs):
+        # Gather all outputs into a single list
+        all_outputs = list(args) + list(kwargs.values())
+        
+        if not all_outputs:
+            return None
+
+        first_type = type(all_outputs[0])
+
+        if issubclass(first_type, dict):
+            out = {}
+            for i, output in enumerate(all_outputs):
+                if not isinstance(output, dict):
+                    raise TypeError(f"Concat expected all outputs to be dicts, but parent {i} returned {type(output)}.")
+                
+                overlap = set(out.keys()).intersection(output.keys())
+                if overlap:
+                    raise ValueError(f"Concat encountered overlapping keys when merging dicts: {overlap}")
+                
+                out.update(output)
+            return out
+
+        elif issubclass(first_type, (list, tuple)):
+            out = []
+            for i, output in enumerate(all_outputs):
+                if not isinstance(output, (list, tuple)):
+                    raise TypeError(f"Concat expected all outputs to be lists/tuples, but parent {i} returned {type(output)}.")
+                out.extend(output)
+            
+            return tuple(out) if issubclass(first_type, tuple) else out
+            
+        else:
+            raise TypeError(f"Concat does not support concatenating raw types like {first_type}. Use Zip instead.")
 
 
 class SizableSequentialSampler(Sampler):
@@ -923,3 +956,17 @@ class ReplacerCollate:
         raise RuntimeError(f"Failed to get a valid replacement for index {failed_index} after {self.max_retries} attempts.")
 
 
+
+class PopCollate:
+    """
+    Collate function to pop out failed samples from the batch, allowing variable batch sizes.
+    Looks for _FailedSample instances and removes them from the batch before collating.
+    """
+    def __init__(self, collate_fn=default_collate):
+        self.collate_fn = collate_fn
+
+    def __call__(self, batch):
+        repaired_batch = [item for item in batch if not isinstance(item, _FailedSample)]
+        if self.collate_fn is None:
+            return repaired_batch
+        return self.collate_fn(repaired_batch)
