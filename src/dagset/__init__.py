@@ -665,29 +665,31 @@ class Node(metaclass=NodeMeta):
         Calculates the length of this node based on its parents.
         """
 
+        #normalize everything to iterables
+        parents = self._parents_iterable
+
         #no parents, this is a source node where len was not overriden, default len is 1 but it should be overridden by the user
-        if not self.parents:
+        if not parents:
             return 1
             
-        # one parent
-        if hasattr(self.parents, '__len__'):
-            return len(self.parents)
-            
-        # several
-        elif isinstance(self.parents, (list, dict)):
-            parents_list = self.parents.values() if isinstance(self.parents, dict) else self.parents
-            priority_lengths = [len(p) for p in parents_list if getattr(p, 'is_finite', True)]
-            if len(set(priority_lengths)) > 1:
-                # raise ValueError(f"Parent length mismatch! All parents must have the same length. Got: {lengths}")
-                warnings.warn(f"Parent length mismatch! All parents should ideally have the same length to avoid unexpected behavior. Got: {priority_lengths}. Assuming max length: {max(priority_lengths)}", category=UserWarning, stacklevel=2)
-            # return lengths[0]
-            return max(priority_lengths) if priority_lengths else 1  # if lengths differ, we take the max, as long as there's at least one parent that matters for length (meaning, it needs the index somewhere upstream of it). if there's no parent in such condition, then simply default to 1, as this node does not really depend on the index and can just repeat the same sample if lengths differ or are missing.
+        try:
+            priority_lengths = [len(p) for p in parents if getattr(p, 'is_finite', True)]
+        except (TypeError, AttributeError):
+            raise TypeError(
+                f"Invalid `parents` type in Node '{self.__class__.__name__}'.\n"
+                f"Expected Node, List[Node], or Dict[str, Node].\n"
+                f"Got: {type(self.parents).__name__} ({self.parents})"
+            )
 
-        raise TypeError(
-            f"Invalid `parents` type in Node '{self.__class__.__name__}'.\n"
-            f"Expected Node, List[Node], or Dict[str, Node].\n"
-            f"Got: {type(self.parents).__name__} ({self.parents})"
+        if len(set(priority_lengths)) > 1:
+            warnings.warn(
+            f"Parent length mismatch in '{self.__class__.__name__}'! "
+            f"All parents should ideally have the same length to avoid unexpected behavior. "
+            f"Got: {priority_lengths}. Assuming max: {max(priority_lengths)}", 
+            category=UserWarning, stacklevel=2
         )
+        
+        return max(priority_lengths) if priority_lengths else 1
     
 
     #just as a note about seeding mechanism here, in case you think 64 bit is not enough:
