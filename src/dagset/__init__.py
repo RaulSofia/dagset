@@ -1,10 +1,10 @@
 # @RaulSofia, 2025, rauljcsofia@gmail.com
 # i am formatting this as a package instead of just a copy-paste module just in case
 """
-Modular DAG Data Pipeline for PyTorch
+Modular DAG Data Pipeline Framework
 =====================================
 This module implements a Pull-Based, or Directed Acyclic Graph (DAG) architecture for 
-building complex, non-linear PyTorch datasets. Unlike standard linear Compose pipelines,
+building complex, non-linear datasets. Unlike standard linear Compose pipelines,
 this architecture supports branching, merging, and multiple inputs/outputs,  
 while maintaining strict determinism and memory safety.
 
@@ -28,9 +28,19 @@ import random
 from typing import Any
 import warnings
 
-from torch.utils.data import Dataset, Sampler, default_collate
-import torch
-#optional imports for smart_copy
+# optional imports to be able to decouple from torch if needed
+try:
+    from torch.utils.data import Sampler, default_collate
+except ImportError:
+    Sampler = object
+    default_collate = None
+
+try:
+    import torch
+except ImportError:
+    torch = None
+
+# optional imports for smart_copy
 try:
     from rdkit import Chem
 except ImportError:
@@ -54,7 +64,7 @@ _MAX_64_BIT = (1 << 64) - 1
 _UNSET = object()
 
 
-class NodeMeta(type(Dataset)):
+class NodeMeta(type):
     _root_class = None
 
     def __new__(mcs, name, bases, attrs):
@@ -85,7 +95,7 @@ class NodeMeta(type(Dataset)):
 
         return instance
 
-class Node(Dataset, metaclass=NodeMeta):
+class Node(metaclass=NodeMeta):
     """
     Base class for all DAG nodes.
     Implements lazy, pull-based data processing with support for branching and merging.
@@ -188,7 +198,7 @@ class Node(Dataset, metaclass=NodeMeta):
             parents_iterable = self.parents
         elif isinstance(self.parents, dict):
             parents_iterable = self.parents.values()
-        elif isinstance(self.parents, (Node, Dataset)):
+        elif hasattr(self.parents, '__len__'):
             parents_iterable = [self.parents]
         
         return any(getattr(p, 'is_finite', True) for p in parents_iterable)
@@ -204,11 +214,11 @@ class Node(Dataset, metaclass=NodeMeta):
         if parents is not None:
             # Strict validation to enforce keyword usage for source nodes
             is_valid_parent = False
-            if isinstance(parents, (Node, Dataset)):
+            if hasattr(parents, '__getitem__'):
                 is_valid_parent = True
-            elif isinstance(parents, list) and all(isinstance(p, (Node, Dataset)) for p in parents):
+            elif isinstance(parents, list) and all(hasattr(p, '__getitem__') for p in parents):
                 is_valid_parent = True
-            elif isinstance(parents, dict) and all(isinstance(p, (Node, Dataset)) for p in parents.values()):
+            elif isinstance(parents, dict) and all(hasattr(p, '__getitem__') for p in parents.values()):
                 is_valid_parent = True
             
             if not is_valid_parent:
@@ -330,7 +340,7 @@ class Node(Dataset, metaclass=NodeMeta):
         num_parents = 0
         if isinstance(self.parents, list):
             num_parents = len(self.parents)
-        elif isinstance(self.parents, (Node, Dataset)):
+        elif hasattr(self.parents, '__getitem__'):
             num_parents = 1
         #if parents is a dict, inputs are passed as kwargs, so no collision risk.
         
@@ -377,7 +387,7 @@ class Node(Dataset, metaclass=NodeMeta):
             return self.parents
         elif isinstance(self.parents, dict):
             return self.parents.values()
-        elif isinstance(self.parents, (Node, Dataset)):
+        elif hasattr(self.parents, '__getitem__'):
             return [self.parents]
         return []
 
@@ -395,7 +405,7 @@ class Node(Dataset, metaclass=NodeMeta):
         for p in self._parents_iterable:
             if isinstance(p, Node):
                 p._set_attribute_recursive(attr_name, value, visited)
-            elif isinstance(p, Dataset):
+            else:
                 # try to set it on non-Node datasets if they support it
                 if hasattr(p, attr_name):
                      setattr(p, attr_name, value)
@@ -417,7 +427,7 @@ class Node(Dataset, metaclass=NodeMeta):
         context_cache = {}
         context_cache['index'] = index
         if self._training:
-            call_seed = int(torch.empty((), dtype=torch.int64).random_().item())
+            call_seed = random.getrandbits(64)
         else:
             call_seed = 0 #on eval, we want the same seed every time for the same index
         context_cache['call_seed'] = call_seed
@@ -624,7 +634,7 @@ class Node(Dataset, metaclass=NodeMeta):
                     parent_input = smart_copy(parent_input)
                  f_kwargs[k] = parent_input
         # single parent (linear chain)
-        elif isinstance(self.parents, (Node, Dataset)):
+        elif hasattr(self.parents, '__getitem__'):
             # direct pass-through
             parent_input = self._resolve_parent(self.parents, context)
             if parent_input is None:
@@ -660,7 +670,7 @@ class Node(Dataset, metaclass=NodeMeta):
             return 1
             
         # one parent
-        if isinstance(self.parents, torch.utils.data.Dataset): #and this includes Nodes too...
+        if hasattr(self.parents, '__len__'):
             return len(self.parents)
             
         # several
@@ -789,6 +799,70 @@ class Merge(Node):
             
         else:
             raise TypeError(f"Concat does not support concatenating raw types like {first_type}. Use Zip instead.")
+
+
+class ToTorch(Node):
+    """
+    Converts inputs to PyTorch tensors.
+    Recursively processes lists, tuples, and dicts.
+
+    This node should be used as the last step in a pipeline intended for training, 
+    to ensure all data is in the correct format for the DataLoader's default_collate 
+    or custom collate functions. 
+    
+    During inference with non-torch backends (like ONNX), this node should be 
+    omitted from the graph.
+    """
+    def forward(self, x):
+        if torch is None:
+            raise ImportError(
+                "You are attempting to use the 'ToTorch' node, but 'torch' is not installed.\n"
+                "Please install PyTorch or remove this node from your pipeline."
+            )
+        return self._to_torch(x)
+
+    def _to_torch(self, obj):
+        if isinstance(obj, (torch.Tensor, np.ndarray)):
+            return torch.as_tensor(obj)
+        elif isinstance(obj, list):
+            return [self._to_torch(i) for i in obj]
+        elif isinstance(obj, tuple):
+            return tuple(self._to_torch(i) for i in obj)
+        elif isinstance(obj, dict):
+            return {k: self._to_torch(v) for k, v in obj.items()}
+        elif isinstance(obj, (int, float, bool)):
+            return torch.tensor(obj)
+        return obj
+
+
+class ToNumPy(Node):
+    """
+    Converts inputs to NumPy arrays.
+    Recursively processes lists, tuples, and dicts.
+    
+    Useful for ensuring a pipeline is fully decoupled from Torch for inference.
+    """
+    def forward(self, x):
+        if np is None:
+            raise ImportError(
+                "You are attempting to use the 'ToNumPy' node, but 'numpy' is not installed."
+            )
+        return self._to_numpy(x)
+
+    def _to_numpy(self, obj):
+        if torch is not None and isinstance(obj, torch.Tensor):
+            return obj.detach().cpu().numpy()
+        elif isinstance(obj, np.ndarray):
+            return obj
+        elif isinstance(obj, list):
+            return [self._to_numpy(i) for i in obj]
+        elif isinstance(obj, tuple):
+            return tuple(self._to_numpy(i) for i in obj)
+        elif isinstance(obj, dict):
+            return {k: self._to_numpy(v) for k, v in obj.items()}
+        elif isinstance(obj, (int, float, bool)):
+            return np.array(obj)
+        return obj
 
 
 class SizableSequentialSampler(Sampler):
