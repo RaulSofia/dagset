@@ -1046,3 +1046,65 @@ class PopCollate:
         if self.collate_fn is None:
             return repaired_batch
         return self.collate_fn(repaired_batch)
+
+
+class BufferedCollator:
+    """
+    Wraps an iterable (e.g. DataLoader) to provide constant-size batches 
+    by buffering valid samples in the main process and applying a collate function
+    when enough samples are collected.
+    Additionally, it supports an on_failure callback to handle failed samples
+    (e.g., for logging or tracking failure rates).
+
+    Parameters
+    ----------
+    iterable : Iterable
+        An iterable that yields batches of samples (e.g., a DataLoader).
+    batch_size : int
+        The desired batch size for the output batches.
+    collate_fn : Callable, optional
+        A function to collate a list of samples into a batch (e.g., default_collate). If None, no collation is applied and lists of samples are returned.
+    on_failure : Callable, optional
+        A callback function that takes a _FailedSample instance as input, called whenever a failed sample is encountered. Useful for logging or tracking failure rates.
+
+    Example
+    -------
+    ```python
+    # Example usage with a DataLoader
+    dataset = MyDataset()
+    dataloader = DataLoader(dataset, batch_size=32, collate_fn=list)  # Use list to get raw samples without collation
+    buffered_batches = BufferedCollator(dataloader, batch_size=32, collate_fn=default_collate)
+    for batch in buffered_batches:
+        # batch is now a properly collated batch of valid samples, with failed samples replaced or removed according to the collate_fn used in the DataLoader
+        train_on_batch(batch)
+    ```
+    """
+    def __init__(self, iterable, batch_size, collate_fn=default_collate, on_failure=None):
+        self.iterable = iterable
+        self.batch_size = batch_size
+        self.collate_fn = collate_fn
+        self.on_failure = on_failure
+        self.buffer = []
+
+    def __iter__(self):
+        self.buffer = []
+        for chunk in self.iterable:
+            for item in chunk:
+                if item is None or isinstance(item, _FailedSample):
+                    if self.on_failure:
+                        self.on_failure(item)
+                    continue
+                
+                self.buffer.append(item)
+                if len(self.buffer) >= self.batch_size:
+                    yield self.collate_fn(self.buffer[:self.batch_size])
+                    self.buffer = self.buffer[self.batch_size:]
+                    
+        if self.buffer:
+            yield self.collate_fn(self.buffer)
+
+    def __len__(self):
+        try:
+            return len(self.iterable)
+        except (AttributeError, TypeError):
+            return 0
