@@ -921,7 +921,8 @@ def smart_copy(obj: Any) -> Any:
         return obj.copy()
     
     # no need to copy immutable primitives, safe to return as is
-    elif isinstance(obj, (int, float, str, bool, type(None))) or type(obj) is object:
+    # we also include numpy scalars (np.generic) as they are essentially immutable values
+    elif isinstance(obj, (int, float, str, bool, type(None))) or (np is not None and isinstance(obj, np.generic)) or type(obj) is object:
         return obj
     
     
