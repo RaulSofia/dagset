@@ -3,7 +3,7 @@
 #
 # drop-in, single file, python >= 3.10
 # required deps: none
-# optional deps: torch (DataLoader integration, ToTorch), numpy (ToNumPy), rdkit (fast Mol copies)
+# optional deps: torch (DataLoader integration, ToTorch), numpy (ToNumPy)
 """
 Modular DAG Data Pipeline Framework
 =====================================
@@ -71,10 +71,6 @@ except ImportError:
     torch = None
 
 # optional imports for smart_copy
-try:
-    from rdkit import Chem
-except ImportError:
-    Chem = None  # RDKit is not available
 try:
     import numpy as np
 except ImportError:
@@ -594,7 +590,7 @@ class Node(metaclass=NodeMeta):
         so the caller decides what to do with them.
 
         With workers, this node and its graph are sent to each worker once, so they must be picklable,
-        and results come back pickled (e.g. rdkit Mols lose their properties unless rdkit is told otherwise).
+        and results come back pickled (objects with custom pickling may not keep all their state).
         With the spawn start method (Windows, macOS) the calling script needs the usual `if __name__ == "__main__":` guard.
 
         Parameters
@@ -1038,12 +1034,8 @@ def smart_copy(obj: Any) -> Any:
     if obj_type in _CUSTOM_COPIERS:
         return _CUSTOM_COPIERS[obj_type](obj)
 
-    # rdkit mol objects (the specific c++ pointer issue)
-    if Chem is not None and isinstance(obj, Chem.Mol):
-        return Chem.Mol(obj)
-    
     # torch tensors
-    elif torch is not None and isinstance(obj, torch.Tensor):
+    if torch is not None and isinstance(obj, torch.Tensor):
         return obj.clone()
 
     # numpy arrays
@@ -1057,7 +1049,7 @@ def smart_copy(obj: Any) -> Any:
     
     
     # lists/tuples/dicts  (recursive check)
-    # must recurse because a list might contain copy-optimized objects like Mols
+    # must recurse because a list might contain copy-optimized objects like tensors
     elif isinstance(obj, list):
         return [smart_copy(x) for x in obj]
     elif isinstance(obj, tuple):

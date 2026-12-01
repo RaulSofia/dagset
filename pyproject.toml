@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dagset"
+version = "0.1.0"
+description = "Dataset pipelines as a graph: branching and merging, deterministic per-sample randomness, failures that keep their origin."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Raul Sofia" }]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+torch = ["torch"]
+numpy = ["numpy"]
+
+[project.urls]
+Repository = "https://github.com/RaulSofia/dagset"
+
+[tool.setuptools.packages.find]
+where = ["src"]
