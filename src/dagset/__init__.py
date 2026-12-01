@@ -1,11 +1,15 @@
 # @RaulSofia, 2025, rauljcsofia@gmail.com
 # i am formatting this as a package instead of just a copy-paste module just in case
+#
+# drop-in, single file, python >= 3.10
+# required deps: none
+# optional deps: torch (DataLoader integration, ToTorch), numpy (ToNumPy), rdkit (fast Mol copies)
 """
 Modular DAG Data Pipeline Framework
 =====================================
-This module implements a Pull-Based, or Directed Acyclic Graph (DAG) architecture for 
+This module implements a Pull-Based, or Directed Acyclic Graph (DAG) architecture for
 building complex, non-linear datasets. Unlike standard linear Compose pipelines,
-this architecture supports branching, merging, and multiple inputs/outputs,  
+this architecture supports branching, merging, and multiple inputs/outputs,
 while maintaining strict determinism and memory safety.
 
 To use and create a DAG pipeline, do as follows:
@@ -16,12 +20,38 @@ Every operation should be deterministic and stateless, relying only on input dat
 you ignore this, it still works, you just wont be able to synchronize random operations
 across branches, like applying the same rotation to a image and to its mask in parallel branches.
 
-Every operation should implement a ``forward`` method. #TODO: expand on this
+Every operation should implement a ``forward`` method, receiving one positional argument per parent
+(or one keyword argument per parent, if parents were given as a dict). Configuration goes in ``setup``,
+never in ``__init__``. Source nodes (no parents) must also implement ``__len__``. Randomness should come
+only from the injected ``seed`` argument.
 
+Example
+-------
+```python
+class ListSource(Node):
+    def setup(self, items):
+        self.items = items
+    def __len__(self):
+        return len(self.items)
+    def forward(self, index): #index is injected
+        return self.items[index]
 
+class AddNoise(Node):
+    def setup(self, sigma=0.1):
+        self.sigma = sigma
+    def forward(self, x, seed): #seed is injected
+        rng = random.Random(seed)
+        return x + rng.gauss(0.0, self.sigma)
+
+source = ListSource(items=[1.0, 2.0, 3.0]) #config always by keyword
+noisy = AddNoise(source, sigma=0.5) #parents always positional
+pair = Zip([source, noisy])
+pair[0] #(1.0, 0.77...)
+```
 """
 
 
+import collections
 import copy
 import inspect
 import random
@@ -212,15 +242,17 @@ class Node(metaclass=NodeMeta):
             parents = list(parents)
 
         if parents is not None:
-            # Strict validation to enforce keyword usage for source nodes
-            is_valid_parent = False
-            if hasattr(parents, '__getitem__'):
-                is_valid_parent = True
-            elif isinstance(parents, list) and all(hasattr(p, '__getitem__') for p in parents):
-                is_valid_parent = True
-            elif isinstance(parents, dict) and all(hasattr(p, '__getitem__') for p in parents.values()):
-                is_valid_parent = True
-            
+            #strict validation to enforce keyword usage for source nodes. str is the classic mistake (a path passed positionally)
+            def _is_data_source(p):
+                return hasattr(p, '__getitem__') and not isinstance(p, (str, bytes, list, dict))
+
+            if isinstance(parents, list):
+                is_valid_parent = all(_is_data_source(p) for p in parents)
+            elif isinstance(parents, dict):
+                is_valid_parent = all(_is_data_source(p) for p in parents.values())
+            else:
+                is_valid_parent = _is_data_source(parents)
+
             if not is_valid_parent:
                 raise TypeError(
                     f"Invalid argument passed to 'parents' in Node '{self.__class__.__name__}'.\n"
@@ -340,9 +372,10 @@ class Node(metaclass=NodeMeta):
         num_parents = 0
         if isinstance(self.parents, list):
             num_parents = len(self.parents)
+        elif isinstance(self.parents, dict):
+            num_parents = 0 #dict parents go as kwargs, no collision risk
         elif hasattr(self.parents, '__getitem__'):
             num_parents = 1
-        #if parents is a dict, inputs are passed as kwargs, so no collision risk.
         
         if num_parents == 0: #no risk
             return
@@ -436,7 +469,8 @@ class Node(metaclass=NodeMeta):
             ret = self._get(context_cache)
             if ret is None:
                 origin = context_cache.get('none_origin', 'Unknown Node')
-                return _FailedSample(index, error=f"None received from node '{origin}', likely due to filtering")
+                return _FailedSample(index, error=f"None received from node '{origin}', likely due to filtering",
+                                     origin=context_cache.get('none_origin_class'))
             
         except Exception as e:
             if self._continue_on_error:
@@ -550,6 +584,65 @@ class Node(metaclass=NodeMeta):
             f"You must implement `forward(self, ...)`."
         )
     
+    def iterate(self, num_workers=0, chunksize=64, max_pending_chunks=None):
+        """
+        Iterates over every sample in index order, optionally in parallel worker processes.
+        A torch free alternative to a DataLoader, for when there is no training (preprocessing, inference).
+        No batching, shuffling or collation, samples come one by one.
+
+        Failed samples are yielded as `_FailedSample` (with `.origin` telling which node filtered them out),
+        so the caller decides what to do with them.
+
+        With workers, this node and its graph are sent to each worker once, so they must be picklable,
+        and results come back pickled (e.g. rdkit Mols lose their properties unless rdkit is told otherwise).
+        With the spawn start method (Windows, macOS) the calling script needs the usual `if __name__ == "__main__":` guard.
+
+        Parameters
+        ----------
+        num_workers : int
+            Number of worker processes. 0 (default) runs everything in the current process, handy for debugging.
+        chunksize : int
+            Indices sent to a worker at once (same name and meaning as in the standard `multiprocessing`
+            and `concurrent.futures`). Bigger is less overhead, smaller is smoother progress.
+            Unrelated to how the data is chunked on disk.
+        max_pending_chunks : int | None
+            Chunks in flight at any time, bounds memory on huge datasets. Defaults to 4 per worker.
+
+        Yields
+        ------
+        Any
+            The sample, or a `_FailedSample`.
+
+        Example
+        -------
+        ```python
+        pipeline.eval()
+        for sample in pipeline.iterate(num_workers=8):
+            if isinstance(sample, _FailedSample):
+                continue
+            ...
+        ```
+        """
+        n = len(self)
+        if num_workers <= 0:
+            for i in range(n):
+                yield self[i]
+            return
+
+        from concurrent.futures import ProcessPoolExecutor
+        max_pending_chunks = max_pending_chunks or 4 * num_workers
+        pool = ProcessPoolExecutor(num_workers, initializer=_iterate_worker_init, initargs=(self,))
+        pending = collections.deque()
+        try:
+            for start in range(0, n, chunksize):
+                pending.append(pool.submit(_iterate_worker_fetch, start, min(start + chunksize, n)))
+                if len(pending) >= max_pending_chunks: #executor.map would submit everything upfront
+                    yield from pending.popleft().result()
+            while pending:
+                yield from pending.popleft().result()
+        finally: #also on break, errors and ctrl+c
+            pool.shutdown(wait=True, cancel_futures=True)
+
     def train(self):
         """
         Sets the dataset to training mode. Propagates the mode to all upstream nodes.
@@ -592,6 +685,7 @@ class Node(metaclass=NodeMeta):
             if result is None and 'none_origin' not in context:
                 name_str = f" '{parent.name}'" if hasattr(parent, 'name') else ""
                 context['none_origin'] = f"{parent.__class__.__name__}{name_str} (ID: {id(parent)})"
+                context['none_origin_class'] = parent.__class__.__name__
 
         context[cache_key] = result  #write to cache
         return result
@@ -657,6 +751,7 @@ class Node(metaclass=NodeMeta):
         if result is None and 'none_origin' not in context:
             name_str = f" '{self.name}'" if hasattr(self, 'name') else ""
             context['none_origin'] = f"{self.__class__.__name__}{name_str} (Salt/ID: {self._salt})"
+            context['none_origin_class'] = self.__class__.__name__
 
         return result
     
@@ -740,13 +835,27 @@ class _FailedSample:
     Example situations include filtering, or, eventually, exceptions that are caught and intended to be ignored instead of causing the entire pipeline to crash.
     """
 
-    def __init__(self, index, error=None):
+    def __init__(self, index, error=None, origin=None):
         self.index = index
         self.error = error
+        self.origin = origin #class name of the node that returned None, if that was the cause
 
     def __repr__(self):
-        return f"_FailedSample(index={self.index}, error={repr(self.error)})"
+        return f"_FailedSample(index={self.index}, origin={self.origin!r}, error={repr(self.error)})"
 
+
+
+_ITERATE_DATASET = None #the node being iterated, one per worker process
+
+
+def _iterate_worker_init(dataset):
+    global _ITERATE_DATASET
+    _ITERATE_DATASET = dataset
+    random.seed() #forked workers inherit the same rng state
+
+
+def _iterate_worker_fetch(start, stop):
+    return [_ITERATE_DATASET[i] for i in range(start, stop)]
 
 
 class Zip(Node):
@@ -803,6 +912,27 @@ class Merge(Node):
             raise TypeError(f"Concat does not support concatenating raw types like {first_type}. Use Zip instead.")
 
 
+class Select(Node):
+    """
+    Outputs a single one of its parents, but only if no parent returned None.
+    Gates a value by other branches, e.g. the raw record of each sample that a filter chain let through:
+    `Select([filtered_mols, raw_records], key=1)`.
+
+    Parents are evaluated in order and evaluation stops at the first None, so put the gating branches
+    first and the selected value last: it is then only computed for samples that pass.
+
+    Parameters
+    ----------
+    key : int | str
+        Position (list parents) or name (dict parents) of the parent to output.
+    """
+    def setup(self, key):
+        self.key = key
+
+    def forward(self, *args, **kwargs):
+        return kwargs[self.key] if kwargs else args[self.key]
+
+
 class ToTorch(Node):
     """
     Converts inputs to PyTorch tensors.
@@ -824,7 +954,7 @@ class ToTorch(Node):
         return self._to_torch(x)
 
     def _to_torch(self, obj):
-        if isinstance(obj, (torch.Tensor, np.ndarray)):
+        if isinstance(obj, torch.Tensor) or (np is not None and isinstance(obj, np.ndarray)):
             return torch.as_tensor(obj)
         elif isinstance(obj, list):
             return [self._to_torch(i) for i in obj]
